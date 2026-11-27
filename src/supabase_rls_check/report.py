@@ -93,6 +93,7 @@ def fix_sql(findings: Sequence[dict[str, Any]], lang: str = 'en') -> str:
             'realtime_messages_no_policy',
             'realtime_messages_policy_true',
             'mfa_table_without_aal2',
+            'column_update_escalation',
         ):
             target = clean(f['schema_name']) + '.' + clean(f['object_name'])
             policy = ': ' + clean(f['policy_name']) if f['policy_name'] else ''

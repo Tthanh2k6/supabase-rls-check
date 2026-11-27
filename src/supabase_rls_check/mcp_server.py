@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .diff import diff_findings
-from .envscan import scan_env
+from .envscan import scan_bundle as _scan_bundle, scan_env
 from .report import deduplicate_and_sort_findings, fix_sql
 from .rules import NOTES, RULES, SEVERITIES, explain_rule as _explain_rule, load_result
 
@@ -22,6 +22,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     'analyze_sql_export',
     'explain_rule',
     'scan_public_env',
+    'scan_bundle',
     'diff_results',
     'list_rules',
 )
@@ -29,6 +30,7 @@ MCP_TOOL_TITLES: dict[str, str] = {
     'analyze_sql_export': 'Analyze SQL export',
     'explain_rule': 'Explain rule',
     'scan_public_env': 'Scan public env',
+    'scan_bundle': 'Scan frontend bundle',
     'diff_results': 'Diff results',
     'list_rules': 'List rules',
 }
@@ -153,6 +155,52 @@ def scan_public_env(path: str) -> dict[str, Any]:
     }
 
 
+def scan_bundle(path: str) -> dict[str, Any]:
+    """Scan local frontend build/source files or directory (read-only, offline, no network) for leaked Supabase service_role JWTs, sb_secret_ keys, and Postgres connection strings, returning masked values only."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError('Provide a path to a local frontend file or directory.')
+    try:
+        envelope = _scan_bundle(path)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError('Unable to scan local frontend bundle path; verify the file or directory exists and is readable.') from exc
+
+    findings = deduplicate_and_sort_findings([envelope])
+    enriched: list[dict[str, Any]] = []
+    for item in findings:
+        severity, title, remedy, _, _ = RULES[item['rule']]
+        entry: dict[str, Any] = {
+            'rule': item['rule'],
+            'severity': severity,
+            'title': title,
+            'file': item.get('file', ''),
+            'line': item.get('line'),
+            'variable': item.get('variable', ''),
+            'masked_value': item.get('masked_value', ''),
+            'schema_name': item['schema_name'],
+            'object_name': item['object_name'],
+            'policy_name': item['policy_name'],
+            'remediation': remedy,
+        }
+        if 'reason' in item:
+            entry['reason'] = item['reason']
+        enriched.append(entry)
+
+    counts = {sev: sum(1 for f in enriched if f['severity'] == sev) for sev in SEVERITIES}
+    return {
+        'total_findings': len(enriched),
+        'counts': counts,
+        'findings': enriched,
+        'limitations': (
+            'Read-only scan of local frontend bundle and source files only; no network requests are '
+            'made and all secret values are masked. Zero findings does not certify that no secrets '
+            'exist in other files.'
+        ),
+    }
+
+
+scan_frontend_bundle = scan_bundle
+
+
 def _enrich_finding(item: dict[str, Any]) -> dict[str, Any]:
     severity, title, remedy, _, _ = RULES[item['rule']]
     entry: dict[str, Any] = {
@@ -214,7 +262,7 @@ def create_mcp_server(fastmcp_cls: Any = None) -> Any:
             except ImportError as exc:
                 raise RuntimeError(MCP_INSTALL_HINT) from exc
     server = fastmcp_cls('supabase-rls-check')
-    for fn in (analyze_sql_export, explain_rule, scan_public_env, diff_results, list_rules):
+    for fn in (analyze_sql_export, explain_rule, scan_public_env, scan_bundle, diff_results, list_rules):
         title = MCP_TOOL_TITLES[fn.__name__]
         server.add_tool(fn, title=title, annotations=_tool_annotations(title))
     return server

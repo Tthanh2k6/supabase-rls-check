@@ -5,7 +5,7 @@ __version__ = '0.7.0'
 
 from .cli import build_parser, main
 from .diff import diff_findings, format_diff_table, should_fail_on_new
-from .envscan import PUBLIC_PREFIXES, format_envscan_table, mask_secret, scan_env
+from .envscan import BUNDLE_EXTENSIONS, PUBLIC_PREFIXES, format_envscan_table, mask_secret, scan_bundle, scan_env
 from .probe import Scripts, fetch, jwt_role, probe, scan_site, validate_url
 from .report import deduplicate_and_sort_findings, fix_sql, quote_identifier, report
 from .rules import (
@@ -15,8 +15,10 @@ from .rules import (
     NOTES,
     RULE_GUIDES,
     RULES,
+    SENSITIVE_UPDATE_COLUMNS,
     SEVERITIES,
     SQL_RULES,
+    USER_OWNED_TABLES,
     VI_SEVERITIES,
     clean,
     explain_rule,
@@ -25,9 +27,11 @@ from .rules import (
     get_check_sql_path,
     load_result,
     read_check_sql,
+    scan_sql,
 )
 
 __all__ = [
+    'BUNDLE_EXTENSIONS',
     'ENV_RULES',
     'EXTENSION_REMEDY',
     'JWT',
@@ -35,9 +39,11 @@ __all__ = [
     'PUBLIC_PREFIXES',
     'RULES',
     'RULE_GUIDES',
+    'SENSITIVE_UPDATE_COLUMNS',
     'SEVERITIES',
     'SQL_RULES',
     'Scripts',
+    'USER_OWNED_TABLES',
     'VI_SEVERITIES',
     '__version__',
     'build_parser',
@@ -60,8 +66,10 @@ __all__ = [
     'quote_identifier',
     'read_check_sql',
     'report',
+    'scan_bundle',
     'scan_env',
     'scan_site',
+    'scan_sql',
     'should_fail_on_new',
     'validate_url',
 ]

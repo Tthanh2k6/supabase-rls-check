@@ -366,4 +366,50 @@ CREATE TABLE public.amfa_settings (user_id uuid);
 ALTER TABLE public.amfa_settings ENABLE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.amfa_settings IS 'notmfa mfactor';
 
+-- 18. column_update_escalation: permissive UPDATE/ALL policy on a public table with updatable sensitive columns
+CREATE TABLE public.accounts (
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL,
+  display_name text NOT NULL,
+  role text NOT NULL DEFAULT 'member',
+  is_admin boolean NOT NULL DEFAULT false,
+  credits integer NOT NULL DEFAULT 0
+);
+ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY accounts_update_own ON public.accounts
+  FOR UPDATE TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
+GRANT UPDATE ON public.accounts TO authenticated;
+
+-- Negative control: table-level UPDATE revoked, only safe column display_name granted UPDATE
+CREATE TABLE public.accounts_safe_grant (
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL,
+  display_name text NOT NULL,
+  role text NOT NULL DEFAULT 'member',
+  is_admin boolean NOT NULL DEFAULT false
+);
+ALTER TABLE public.accounts_safe_grant ENABLE ROW LEVEL SECURITY;
+CREATE POLICY accounts_safe_grant_update ON public.accounts_safe_grant
+  FOR UPDATE TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id);
+REVOKE ALL ON public.accounts_safe_grant FROM PUBLIC, anon, authenticated;
+GRANT SELECT, UPDATE (display_name) ON public.accounts_safe_grant TO authenticated;
+
+-- Negative control: WITH CHECK explicitly guards the sensitive column
+CREATE TABLE public.accounts_guarded_check (
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL,
+  display_name text NOT NULL,
+  role text NOT NULL DEFAULT 'member'
+);
+ALTER TABLE public.accounts_guarded_check ENABLE ROW LEVEL SECURITY;
+CREATE POLICY accounts_guarded_check_update ON public.accounts_guarded_check
+  FOR UPDATE TO authenticated
+  USING ((select auth.uid()) = user_id)
+  WITH CHECK ((select auth.uid()) = user_id AND role = 'member');
+GRANT UPDATE ON public.accounts_guarded_check TO authenticated;
+
 COMMIT;

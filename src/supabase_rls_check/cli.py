@@ -12,7 +12,7 @@ import requests
 
 from . import __version__
 from .diff import diff_findings, format_diff_table, should_fail_on_new
-from .envscan import format_envscan_table, scan_env
+from .envscan import format_envscan_table, scan_bundle, scan_env
 from .mcp_server import run_mcp_server
 from .probe import probe
 from .report import report
@@ -103,6 +103,20 @@ def build_parser() -> argparse.ArgumentParser:
         help='Optional output JSON path compatible with report --from (e.g. envscan.json)',
     )
 
+    scan_bundle_parser = sub.add_parser(
+        'scan-bundle',
+        parents=[consent],
+        help='Scan local frontend build/source files or directory (read-only, no network) for leaked service_role JWTs, sb_secret_ keys, and Postgres URLs',
+    )
+    scan_bundle_parser.add_argument(
+        'path',
+        help='Local frontend build/source directory or file to scan (reads local files only and masks secret values)',
+    )
+    scan_bundle_parser.add_argument(
+        '--out',
+        help='Optional output JSON path compatible with report --from (e.g. bundlescan.json)',
+    )
+
     diff_parser = sub.add_parser(
         'diff',
         parents=[consent],
@@ -168,6 +182,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == 'scan-env':
         try:
             result = scan_env(args.path)
+            print(format_envscan_table(result))
+            if args.out:
+                Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            return 0
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    if args.mode == 'scan-bundle':
+        try:
+            result = scan_bundle(args.path)
             print(format_envscan_table(result))
             if args.out:
                 Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

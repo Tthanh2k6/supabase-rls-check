@@ -1,6 +1,7 @@
 rule,schema_name,object_name,policy_name,basis
 auth_users_exposed,public,auth_directory,,
 auth_users_exposed,public,auth_snapshot,,
+column_update_escalation,public,accounts,accounts_update_own,"credits, is_admin, role"
 definer_anon_exec,public,create_order(uuid),,
 definer_search_path,public,handle_new_user(),,
 definer_trusts_id_arg,public,get_user_orders(p_user_id uuid),,p_user_id

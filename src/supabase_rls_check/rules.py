@@ -150,6 +150,13 @@ RULES: dict[str, tuple[str, str, str, str, str]] = {
         'Bảng đánh dấu MFA thiếu policy RESTRICTIVE kiểm tra aal2 (cần rà soát)',
         'Cần rà soát: giữ policy chủ sở hữu, thêm policy AS RESTRICTIVE TO authenticated với USING và WITH CHECK kiểm tra (select auth.jwt()->>\'aal\') = \'aal2\'; bật RLS.',
     ),
+    'column_update_escalation': (
+        'High',
+        'UPDATE policy allows modifying sensitive privilege or billing columns',
+        'Revoke table-level UPDATE from anon/authenticated and GRANT UPDATE only on safe user-editable columns, or enforce column immutability in a WITH CHECK guard or BEFORE UPDATE trigger.',
+        'Policy UPDATE cho phép sửa cột phân quyền hoặc số dư nhạy cảm',
+        'Thu hồi quyền UPDATE cấp bảng của anon/authenticated và chỉ GRANT UPDATE trên các cột an toàn được phép sửa, hoặc chặn đổi giá trị cột nhạy cảm trong WITH CHECK hay BEFORE UPDATE trigger.',
+    ),
     'anon_readable': (
         'High',
         'Rows readable without login',
@@ -222,6 +229,7 @@ SQL_RULES: tuple[str, ...] = (
     'realtime_messages_no_policy',
     'realtime_messages_policy_true',
     'mfa_table_without_aal2',
+    'column_update_escalation',
 )
 
 ENV_RULES: tuple[str, ...] = (
@@ -686,6 +694,42 @@ RULE_GUIDES: dict[str, dict[str, str]] = {
             "  WITH CHECK ((SELECT auth.jwt()->>'aal') = 'aal2');"
         ),
     },
+    'column_update_escalation': {
+        'source': 'SQL catalog check (check.sql) and static SQL scan (scan_sql)',
+        'why': (
+            'A permissive UPDATE or ALL policy in public allows anon or authenticated users to update '
+            'their own row on a table that contains sensitive authorization or billing columns '
+            '(role, is_admin, plan, tier, credits, balance, subscription_status, or org_id), and the '
+            'role holds UPDATE privileges on those columns without a WITH CHECK guard. Row-level '
+            'USING ((select auth.uid()) = user_id) only restricts which row is updated, not which '
+            'columns, so a user can call PATCH /rest/v1/profiles with {"role": "admin", "is_admin": true} '
+            'to self-elevate.'
+        ),
+        'why_vi': (
+            'Policy PERMISSIVE cho lệnh UPDATE hoặc ALL trong schema public cho phép anon hoặc authenticated '
+            'cập nhật dòng của chính họ trên bảng có cột phân quyền hoặc số dư nhạy cảm '
+            '(role, is_admin, plan, tier, credits, balance, subscription_status hoặc org_id), trong khi '
+            'role này vẫn có quyền UPDATE trên các cột đó và biểu thức WITH CHECK không khóa giá trị cột. '
+            'Điều kiện USING ((select auth.uid()) = user_id) chỉ giới hạn dòng được sửa chứ không giới hạn cột, '
+            'nên người dùng có thể gửi PATCH /rest/v1/profiles kèm {"role": "admin", "is_admin": true} để tự nâng quyền.'
+        ),
+        'caveat': (
+            'Column-name and WITH CHECK text heuristic (basis lists the updatable sensitive columns). '
+            'A BEFORE UPDATE trigger that resets or rejects changes to those columns also prevents '
+            'escalation but is not inspected in trigger function bodies.'
+        ),
+        'caveat_vi': (
+            'Dò theo tên cột và văn bản WITH CHECK (cơ sở cảnh báo liệt kê các cột nhạy cảm có quyền sửa). '
+            'Trigger BEFORE UPDATE chặn hoặc khôi phục giá trị các cột này cũng ngăn nâng quyền nhưng công cụ '
+            'không phân tích sâu thân hàm trigger.'
+        ),
+        'example': (
+            '-- Revoke table-level UPDATE and grant column-level UPDATE only on safe user-editable columns:\n'
+            'REVOKE UPDATE ON public.profiles FROM PUBLIC, anon, authenticated;\n'
+            'GRANT UPDATE (display_name, avatar_url) ON public.profiles TO authenticated;\n'
+            '-- Or move sensitive columns (role, is_admin, plan, credits, balance) to a separate server-managed table.'
+        ),
+    },
     'anon_readable': {
         'source': 'Anonymous HTTP probe (probe)',
         'why': (
@@ -981,3 +1025,306 @@ def read_check_sql() -> str:
         return resources.files('supabase_rls_check.sql').joinpath('check.sql').read_text(encoding='utf-8')
     except (FileNotFoundError, ModuleNotFoundError, TypeError):
         return get_check_sql_path().read_text(encoding='utf-8')
+
+
+SENSITIVE_UPDATE_COLUMNS: tuple[str, ...] = (
+    'role',
+    'is_admin',
+    'plan',
+    'tier',
+    'credits',
+    'balance',
+    'subscription_status',
+    'org_id',
+)
+
+USER_OWNED_TABLES: frozenset[str] = frozenset(
+    {
+        'profiles',
+        'users',
+        'accounts',
+        'members',
+        'user_profiles',
+        'org_members',
+        'team_members',
+    }
+)
+
+_SQL_COMMENT_RE = re.compile(r'--[^\r\n]*|/\*[\s\S]*?\*/')
+_CREATE_TABLE_RE = re.compile(
+    r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."]+)\s*\(([\s\S]*?)\)\s*;',
+    re.IGNORECASE,
+)
+_ALTER_ADD_COL_RE = re.compile(
+    r'\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([A-Za-z0-9_."]+)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?("?[A-Za-z_][A-Za-z0-9_]*"?)\b',
+    re.IGNORECASE,
+)
+_REVOKE_UPDATE_TABLE_RE = re.compile(
+    r'\bREVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|[^;]*?\bUPDATE\b)\s*(?:\(([^)]+)\))?\s*ON\s+(?:TABLE\s+)?([A-Za-z0-9_."]+)\s+FROM\b',
+    re.IGNORECASE,
+)
+_GRANT_UPDATE_COLS_RE = re.compile(
+    r'\bGRANT\s+[^;(]*?\bUPDATE\s*\(([^)]+)\)\s*ON\s+(?:TABLE\s+)?([A-Za-z0-9_."]+)\s+TO\b',
+    re.IGNORECASE,
+)
+_GRANT_UPDATE_TABLE_RE = re.compile(
+    r'\bGRANT\s+(?:ALL(?:\s+PRIVILEGES)?|[^;(]*?\bUPDATE\b)(?!\s*\()\s*ON\s+(?:TABLE\s+)?([A-Za-z0-9_."]+)\s+TO\b',
+    re.IGNORECASE,
+)
+_CREATE_VIEW_RE = re.compile(
+    r'\bCREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+([A-Za-z0-9_."]+)\s*(?:WITH\s*\(([^)]*)\))?\s+AS\b',
+    re.IGNORECASE,
+)
+_ALTER_VIEW_INVOKER_RE = re.compile(
+    r'\bALTER\s+VIEW\s+(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."]+)\s+SET\s*\(([^)]*)\)',
+    re.IGNORECASE,
+)
+_SECURITY_INVOKER_TRUE_RE = re.compile(
+    r'\bsecurity_invoker\s*=\s*(?:true|on|1|\'true\'|\'on\'|\'1\')\b',
+    re.IGNORECASE,
+)
+_CREATE_POLICY_RE = re.compile(
+    r'\bCREATE\s+POLICY\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s+ON\s+(?:ONLY\s+)?([A-Za-z0-9_."]+)([\s\S]*?);',
+    re.IGNORECASE,
+)
+
+
+def _split_qualified_name(raw: str) -> tuple[str, str]:
+    """Split an optionally schema-qualified SQL identifier into (schema, name)."""
+    parts = [p.strip().strip('"').lower() for p in raw.strip().split('.') if p.strip()]
+    if len(parts) >= 2:
+        return parts[-2], parts[-1]
+    if len(parts) == 1:
+        return 'public', parts[0]
+    return 'public', ''
+
+
+def _extract_balanced_parens(text: str, start_idx: int) -> str:
+    """Extract the content inside balanced parentheses starting at or after start_idx."""
+    open_pos = text.find('(', start_idx)
+    if open_pos == -1:
+        return ''
+    depth = 0
+    in_quote = False
+    chars: list[str] = []
+    for ch in text[open_pos + 1:]:
+        if ch == "'":
+            in_quote = not in_quote
+            chars.append(ch)
+        elif not in_quote and ch == '(':
+            depth += 1
+            chars.append(ch)
+        elif not in_quote and ch == ')':
+            if depth == 0:
+                break
+            depth -= 1
+            chars.append(ch)
+        else:
+            chars.append(ch)
+    return ''.join(chars)
+
+
+def _parse_table_columns(body: str) -> set[str]:
+    """Extract column names from a CREATE TABLE column list body."""
+    cols: set[str] = set()
+    depth = 0
+    current: list[str] = []
+    items: list[str] = []
+    for ch in body:
+        if ch == '(':
+            depth += 1
+            current.append(ch)
+        elif ch == ')':
+            depth = max(0, depth - 1)
+            current.append(ch)
+        elif ch == ',' and depth == 0:
+            items.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    if current:
+        items.append(''.join(current).strip())
+
+    skip_Constraint_keywords = {'constraint', 'primary', 'foreign', 'unique', 'check', 'exclude', 'like'}
+    for item in items:
+        if not item:
+            continue
+        first_token = item.split()[0].strip('"').lower()
+        if first_token in skip_Constraint_keywords:
+            continue
+        if re.fullmatch(r'[a-z_][a-z0-9_]*', first_token):
+            cols.add(first_token)
+    return cols
+
+
+def scan_sql(source: str | Path) -> dict[str, Any]:
+    """Statically scan SQL DDL text, a .sql file, or a directory of .sql files for RLS and view issues."""
+    sql_texts: list[str] = []
+    if isinstance(source, Path):
+        target_path: Path | None = source
+    elif isinstance(source, str) and '\n' not in source and len(source) < 260:
+        try:
+            candidate = Path(source)
+            target_path = candidate if candidate.exists() else None
+        except OSError:
+            target_path = None
+    else:
+        target_path = None
+
+    if target_path is not None:
+        if target_path.is_dir():
+            for sql_file in sorted(target_path.rglob('*.sql')):
+                if sql_file.is_file():
+                    sql_texts.append(sql_file.read_text(encoding='utf-8', errors='replace'))
+        elif target_path.is_file():
+            sql_texts.append(target_path.read_text(encoding='utf-8', errors='replace'))
+        else:
+            raise ValueError('Provide an existing SQL file, directory, or SQL DDL string.')
+    elif isinstance(source, str):
+        sql_texts.append(source)
+    else:
+        raise ValueError('Provide an existing SQL file, directory, or SQL DDL string.')
+
+    combined_raw = '\n;\n'.join(sql_texts)
+    stripped = _SQL_COMMENT_RE.sub(' ', combined_raw)
+
+    findings: list[dict[str, Any]] = []
+
+    # 1. Detect CREATE [OR REPLACE] VIEW in public without security_invoker = true
+    invoker_altered_views: set[str] = set()
+    for alter_match in _ALTER_VIEW_INVOKER_RE.finditer(stripped):
+        schema, vname = _split_qualified_name(alter_match.group(1))
+        opts = alter_match.group(2) or ''
+        if schema == 'public' and vname and _SECURITY_INVOKER_TRUE_RE.search(opts):
+            invoker_altered_views.add(vname)
+
+    seen_views: set[str] = set()
+    for view_match in _CREATE_VIEW_RE.finditer(stripped):
+        prefix_start = max(0, view_match.start() - 25)
+        prefix_text = stripped[prefix_start:view_match.start()].upper()
+        if 'MATERIALIZED' in prefix_text:
+            continue
+        schema, vname = _split_qualified_name(view_match.group(1))
+        if schema != 'public' or not vname:
+            continue
+        opts = view_match.group(2) or ''
+        if _SECURITY_INVOKER_TRUE_RE.search(opts) or vname in invoker_altered_views:
+            seen_views.discard(vname)
+            continue
+        if vname not in seen_views:
+            seen_views.add(vname)
+            findings.append(finding('view_not_invoker', 'public', vname, '', ''))
+
+    # 2. Detect Column-Level UPDATE Privilege Escalation
+    table_columns: dict[str, set[str]] = {}
+    for tbl_match in _CREATE_TABLE_RE.finditer(stripped):
+        schema, tname = _split_qualified_name(tbl_match.group(1))
+        if schema == 'public' and tname:
+            table_columns.setdefault(tname, set()).update(_parse_table_columns(tbl_match.group(2)))
+
+    for add_match in _ALTER_ADD_COL_RE.finditer(stripped):
+        schema, tname = _split_qualified_name(add_match.group(1))
+        col_name = add_match.group(2).strip('"').lower()
+        if schema == 'public' and tname and col_name:
+            table_columns.setdefault(tname, set()).add(col_name)
+
+    revoked_table_update: set[str] = set()
+    revoked_col_update: dict[str, set[str]] = {}
+    for rev_match in _REVOKE_UPDATE_TABLE_RE.finditer(stripped):
+        col_list_raw = rev_match.group(1)
+        schema, tname = _split_qualified_name(rev_match.group(2))
+        if schema != 'public' or not tname:
+            continue
+        if col_list_raw:
+            cols = {c.strip().strip('"').lower() for c in col_list_raw.split(',') if c.strip()}
+            revoked_col_update.setdefault(tname, set()).update(cols)
+        else:
+            revoked_table_update.add(tname)
+
+    granted_col_update: dict[str, set[str]] = {}
+    for grant_match in _GRANT_UPDATE_COLS_RE.finditer(stripped):
+        col_list_raw = grant_match.group(1)
+        schema, tname = _split_qualified_name(grant_match.group(2))
+        if schema == 'public' and tname:
+            cols = {c.strip().strip('"').lower() for c in col_list_raw.split(',') if c.strip()}
+            granted_col_update.setdefault(tname, set()).update(cols)
+
+    granted_table_update: set[str] = set()
+    for grant_tbl_match in _GRANT_UPDATE_TABLE_RE.finditer(stripped):
+        schema, tname = _split_qualified_name(grant_tbl_match.group(1))
+        if schema == 'public' and tname:
+            granted_table_update.add(tname)
+
+    sensitive_set = set(SENSITIVE_UPDATE_COLUMNS)
+    for pol_match in _CREATE_POLICY_RE.finditer(stripped):
+        raw_pol_name = pol_match.group(1).strip()
+        pol_name = raw_pol_name[1:-1] if (raw_pol_name.startswith('"') and raw_pol_name.endswith('"')) else raw_pol_name
+        schema, tname = _split_qualified_name(pol_match.group(2))
+        rest = pol_match.group(3)
+        if schema != 'public' or not tname:
+            continue
+
+        if re.search(r'\bAS\s+RESTRICTIVE\b', rest, re.IGNORECASE):
+            continue
+
+        cmd_match = re.search(r'\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b', rest, re.IGNORECASE)
+        cmd = cmd_match.group(1).upper() if cmd_match else 'ALL'
+        if cmd not in ('UPDATE', 'ALL'):
+            continue
+
+        to_match = re.search(
+            r'\bTO\s+([A-Za-z0-9_,\s"]+)(?=\bUSING\b|\bWITH\s+CHECK\b|$)',
+            rest,
+            re.IGNORECASE,
+        )
+        if to_match:
+            roles = {r.strip().strip('"').lower() for r in to_match.group(1).split(',') if r.strip()}
+            if not (roles & {'anon', 'authenticated', 'public'}):
+                continue
+
+        if tname in table_columns:
+            candidate_sensitive = sorted(table_columns[tname] & sensitive_set)
+        elif tname in USER_OWNED_TABLES:
+            candidate_sensitive = sorted(sensitive_set)
+        else:
+            candidate_sensitive = []
+
+        if not candidate_sensitive:
+            continue
+
+        wc_match = re.search(r'\bWITH\s+CHECK\s*\(', rest, re.IGNORECASE)
+        with_check_expr = _extract_balanced_parens(rest, wc_match.start()) if wc_match else ''
+
+        exposed_cols: list[str] = []
+        for col in candidate_sensitive:
+            if col in revoked_col_update.get(tname, set()):
+                continue
+            if tname in revoked_table_update and tname not in granted_table_update:
+                if col not in granted_col_update.get(tname, set()):
+                    continue
+            if tname in granted_col_update and tname not in granted_table_update:
+                if col not in granted_col_update[tname]:
+                    continue
+            if with_check_expr and re.search(rf'\b{re.escape(col)}\b', with_check_expr, re.IGNORECASE):
+                continue
+            exposed_cols.append(col)
+
+        # If table had no CREATE TABLE definition, any explicit WITH CHECK guard on a sensitive column
+        # indicates the author added a column-level self-elevation check.
+        if tname not in table_columns and with_check_expr:
+            if any(re.search(rf'\b{re.escape(c)}\b', with_check_expr, re.IGNORECASE) for c in sensitive_set):
+                continue
+
+        if exposed_cols:
+            findings.append(
+                finding(
+                    'column_update_escalation',
+                    'public',
+                    tname,
+                    pol_name,
+                    ', '.join(sorted(exposed_cols)),
+                )
+            )
+
+    return {'findings': findings, 'notes': [], 'observations': []}
+

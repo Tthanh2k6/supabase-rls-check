@@ -274,6 +274,36 @@ WITH policy_expressions AS (
         AND e.expression ~* '\mauth[[:space:]]*\.[[:space:]]*jwt[[:space:]]*\([[:space:]]*\)'
         AND e.expression ~* '\maal2\M'
     )
+  UNION ALL
+  SELECT 'column_update_escalation', p.schemaname::text, p.tablename::text, p.policyname::text,
+         cols.basis
+  FROM pg_catalog.pg_policies p
+  JOIN pg_catalog.pg_namespace n ON n.nspname = p.schemaname
+  JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
+  CROSS JOIN LATERAL (
+    SELECT string_agg(a.attname::text, ', ' ORDER BY a.attname) AS basis
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = c.oid
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND a.attname ~* '^(role|is_admin|plan|tier|credits|balance|subscription_status|org_id)$'
+      AND coalesce(p.with_check, '') !~* ('\m' || a.attname || '\M')
+      AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.rolname IN ('anon', 'authenticated')
+          AND p.roles && ARRAY[r.rolname, 'public'::name]
+          AND (
+            pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE')
+            OR pg_catalog.has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE')
+          )
+      )
+  ) cols
+  WHERE p.schemaname = 'public'
+    AND c.relkind IN ('r', 'p')
+    AND p.permissive = 'PERMISSIVE'
+    AND p.cmd IN ('UPDATE', 'ALL')
+    AND p.roles && ARRAY['anon', 'authenticated', 'public']::name[]
+    AND cols.basis IS NOT NULL
 )
 SELECT rule, schema_name, object_name, policy_name, basis FROM findings
 ORDER BY rule, schema_name, object_name, policy_name, basis;

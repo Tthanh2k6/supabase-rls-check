@@ -39,6 +39,24 @@ SOURCE_EXTENSIONS: frozenset[str] = frozenset(
     {'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.vue', '.svelte'}
 )
 
+BUNDLE_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        'node_modules',
+        '.git',
+        '.venv',
+        'venv',
+        '__pycache__',
+        '.pytest_cache',
+        '.gradle',
+        '.turbo',
+        'coverage',
+    }
+)
+
+BUNDLE_EXTENSIONS: frozenset[str] = frozenset(
+    {'.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.html', '.htm', '.vue', '.svelte'}
+)
+
 PUBLIC_PREFIXES: tuple[str, ...] = (
     'EXPO_PUBLIC_',
     'NEXT_PUBLIC_',
@@ -82,7 +100,7 @@ PUBLIC_VAR_IN_CODE_RE = re.compile(
     r'''["']?\b((?:EXPO_PUBLIC_|NEXT_PUBLIC_|VITE_|REACT_APP_|PUBLIC_|NUXT_PUBLIC_)[A-Za-z0-9_]*)\b["']?\s*[:=]\s*["'`]([^"'`\r\n]+)["'`]'''
 )
 SB_SECRET_RE = re.compile(r'\bsb_secret_[A-Za-z0-9_-]+')
-POSTGRES_URL_RE = re.compile(r'\bpostgres(?:ql)?://[^:/@\s"\'`]+:([^@\s"\'`]+)@[^\s"\'`]+', re.IGNORECASE)
+POSTGRES_URL_RE = re.compile(r'\bpostgres(?:ql)?://[^:/@\s"\'`<>]+:([^@\s"\'`<>]+)@[^\s"\'`<>);,]+', re.IGNORECASE)
 # Optional closing quote after the name so JSON-style keys ("supabaseKey": "...") are inferred too.
 CLIENT_VAR_ASSIGN_RE = re.compile(r'\b([A-Za-z_$][A-Za-z0-9_$]*)["\']?\s*[:=]\s*["\'`]')
 POSTGRES_REASON = 'Postgres connection string'
@@ -358,6 +376,124 @@ def scan_env(path: str | Path) -> dict[str, Any]:
                         findings.append(
                             _build_env_finding(rule_id, rel_path, line_no, inferred_var, tok, reason)
                         )
+
+    return {'findings': findings, 'notes': [], 'observations': []}
+
+
+def _is_bundle_candidate(filename: str) -> bool:
+    lower = filename.lower()
+    if lower == '.env' or lower.startswith('.env.'):
+        return True
+    if _is_config_file(filename):
+        return True
+    return Path(lower).suffix in BUNDLE_EXTENSIONS
+
+
+def _scan_bundle_file(file_path: Path, rel_path: str) -> list[dict[str, Any]]:
+    """Scan a single frontend bundle, source, HTML, or .env.example file for leaked secrets."""
+    bundle_max_bytes = 5 * 1024 * 1024
+    try:
+        if file_path.is_symlink() or file_path.stat().st_size > bundle_max_bytes:
+            return []
+        raw = file_path.read_bytes()
+    except OSError:
+        return []
+
+    if len(raw) > bundle_max_bytes or b'\x00' in raw:
+        return []
+
+    text = raw.decode('utf-8', errors='replace')
+    del raw
+
+    filename = file_path.name
+    is_env = _is_env_file(filename)
+    file_findings: list[dict[str, Any]] = []
+
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if is_env and stripped.startswith('#'):
+            continue
+
+        matched_tokens_on_line: set[str] = set()
+        env_var_name = ''
+        if is_env:
+            env_match = ENV_LINE_RE.match(line)
+            if env_match:
+                env_var_name = env_match.group(1)
+                val = _parse_env_rhs(env_match.group(2))
+                classified = _classify_public_var(env_var_name, val)
+                if classified is not None:
+                    rule_id, reason = classified
+                    file_findings.append(
+                        _build_env_finding(rule_id, rel_path, line_no, env_var_name, val, reason)
+                    )
+                    matched_tokens_on_line.add(val)
+
+        for tok, reason in _extract_agent_secrets(line):
+            if tok in matched_tokens_on_line:
+                continue
+            matched_tokens_on_line.add(tok)
+
+            inferred_var = env_var_name
+            if not inferred_var:
+                pos = line.find(tok)
+                prefix = line[:pos] if pos != -1 else line
+                var_matches = list(CLIENT_VAR_ASSIGN_RE.finditer(prefix))
+                if var_matches:
+                    candidate_var = var_matches[-1].group(1)
+                    if tok not in candidate_var:
+                        inferred_var = candidate_var
+
+            if reason == POSTGRES_REASON:
+                rule_id = 'db_url_in_client_code'
+            elif is_env and inferred_var.startswith(PUBLIC_PREFIXES):
+                rule_id = 'public_env_service_role'
+            else:
+                rule_id = 'service_role_in_client_code'
+
+            file_findings.append(
+                _build_env_finding(rule_id, rel_path, line_no, inferred_var, tok, reason)
+            )
+
+    return file_findings
+
+
+def scan_bundle(path: str | Path) -> dict[str, Any]:
+    """Scan a local frontend build/source directory or single file (offline, read-only) for leaked secrets."""
+    root = Path(path)
+    if not root.exists():
+        raise ValueError('Provide an existing local file or directory path.')
+
+    if root.is_file():
+        return {
+            'findings': _scan_bundle_file(root, root.name),
+            'notes': [],
+            'observations': [],
+        }
+
+    if not root.is_dir():
+        raise ValueError('Provide an existing local file or directory path.')
+
+    findings: list[dict[str, Any]] = []
+    for dirpath, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            if d in BUNDLE_SKIP_DIRS:
+                continue
+            rel_dir = (Path(dirpath) / d).relative_to(root).as_posix()
+            if any(rel_dir == skip or rel_dir.endswith('/' + skip) for skip in SKIP_REL_DIRS):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for filename in sorted(files):
+            if not _is_bundle_candidate(filename):
+                continue
+            file_path = Path(dirpath) / filename
+            rel_path = file_path.relative_to(root).as_posix()
+            findings.extend(_scan_bundle_file(file_path, rel_path))
 
     return {'findings': findings, 'notes': [], 'observations': []}
 
