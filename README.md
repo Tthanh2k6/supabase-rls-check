@@ -4,16 +4,18 @@
 
 [![PyPI](https://img.shields.io/pypi/v/supabase-rls-check)](https://pypi.org/project/supabase-rls-check/)
 
-A command-line tool that reads PostgreSQL catalog metadata from a Supabase project and flags Row Level Security (RLS) mistakes: tables without RLS, `USING (true)` policies, `SECURITY DEFINER` functions callable by `anon`, public Storage buckets and 16 other patterns. It also scans a local app folder for leaked `service_role` keys. It never needs a database password or a `service_role` key, and it never reads table rows. It also ships as an MCP server and a GitHub Action. Python 3.11+, PostgreSQL 15+.
+Finds Row Level Security mistakes in a Supabase project from catalog metadata: tables without RLS, `USING (true)` policies, public buckets and leaked `service_role` keys.
 
-It is for people who ship a Supabase app with the `anon` key in the browser and want to check what that key can reach. It is a review aid, not a penetration test (see Limitations).
+It is for people who ship a Supabase app with the `anon` key in the browser and want to check what that key can reach. It is a review aid, not a penetration test (see Limitations). It never needs a database password or a `service_role` key, and it never reads table rows. It checks 20 catalog rules, scans a local app folder for leaked keys, and also ships as an MCP server and a GitHub Action.
+
+Requires Python 3.11+ and a PostgreSQL 15+ Supabase project (to run `check.sql` in its SQL Editor).
 
 ```bash
 pipx install supabase-rls-check      # or: uvx supabase-rls-check --help
-supabase-rls-check report --from demo/todo_ai.csv --out-dir demo --project "todo-ai (fictional demo)" --i-own-this-project
+supabase-rls-check report --from demo/todo_ai.csv --out-dir demo --project "todo-ai (fictional demo)" --i-own-this-project   # demo file is in this repo
 ```
 
-The second command runs on the fictional dataset in [`demo/todo_ai.csv`](demo/todo_ai.csv):
+The second command runs the report step on the fictional dataset in [`demo/todo_ai.csv`](demo/todo_ai.csv):
 
 ```
 rule,schema_name,object_name,policy_name
@@ -232,17 +234,11 @@ jobs:
 
 `policy_true_writable`, `policy_user_metadata`, `policy_auth_per_row`, `auth_users_exposed`, `matview_api_exposed`, `public_bucket_listable`, `policy_any_authenticated`, `secret_column_exposed`, `definer_trusts_id_arg` and all three Realtime/MFA rules add only commented guidance to `fix.sql`, never DDL. To make `sensitive_anon_policy` independent of table names, tag tables with `COMMENT ON TABLE public.x IS 'pii'`.
 
-**Realtime and MFA:** Private Broadcast/Presence channels use `realtime.messages` policies: `SELECT` authorizes receiving and `INSERT` authorizes sending; scope them by `realtime.topic()` and membership ([Realtime authorization](https://supabase.com/docs/guides/realtime/authorization)). To opt a table into MFA review, use `COMMENT ON TABLE public.x IS 'mfa'` or the name conventions above. An `aal2` check in a `PERMISSIVE` policy can be bypassed by another permissive grant, so the check looks for `RESTRICTIVE` ([MFA guide](https://supabase.com/docs/guides/auth/auth-mfa)). These are catalog heuristics; test channel access and both `aal1`/`aal2` sessions separately.
+Realtime and MFA. Private Broadcast/Presence channels use `realtime.messages` policies: `SELECT` authorizes receiving and `INSERT` authorizes sending; scope them by `realtime.topic()` and membership ([Realtime authorization](https://supabase.com/docs/guides/realtime/authorization)). To opt a table into MFA review, use `COMMENT ON TABLE public.x IS 'mfa'` or the name conventions above. An `aal2` check in a `PERMISSIVE` policy can be bypassed by another permissive grant, so the check looks for `RESTRICTIVE` ([MFA guide](https://supabase.com/docs/guides/auth/auth-mfa)). These are catalog heuristics; test channel access and both `aal1`/`aal2` sessions separately.
 
 Some rules overlap on purpose. `policy_true` fires on the same policy as `policy_true_writable`. A materialized view over `auth.users` produces both `auth_users_exposed` and `matview_api_exposed`. A regular view over `auth.users` can also trigger `view_not_invoker`. A listable public bucket produces both `public_bucket` and `public_bucket_listable`.
 
 Policy checks are heuristics over PostgreSQL's deparsed SQL. The per-row auth check only recognizes calls wrapped directly in a `SELECT`; complex subqueries need manual review. The `auth.users` check follows direct dependencies and returns nothing when `auth.users` does not exist.
-
-## How it is tested
-
-- `pytest` runs the offline suite (`python -m pytest -q`; probe tests block real HTTP requests). It covers consent, probing limits and redaction, `scan-env`, `diff`, escaping, English/Vietnamese output, exports for all 20 catalog rules, and MCP tools (including `list_rules`, excluding `probe`). Live PostgreSQL tests skip unless `RLS_CHECK_TEST_DATABASE` is explicitly set.
-- GitHub Actions runs `check.sql` on PostgreSQL 15. `tests/fixtures/seed_pg.sql` plants issues for 19 rules next to controls, and CI compares 38 expected findings (with `basis`) exactly. The mutually exclusive no-policy case uses `seed_realtime_no_policy.sql` and `realtime_no_policy.csv`. CI also checks missing Auth/Realtime objects, anonymous-only and PUBLIC policies, disabled RLS, both policy expressions and restrictive MFA checks.
-- A second CI job, `diff-e2e` (also runnable as `scripts/e2e_diff.py` with `psql` available), applies a small schema, builds a report, reruns unchanged (`diff --fail-on-new high` exits `0`), adds `COMMENT ON TABLE ... IS 'pii'`, reruns, and checks that the same command now exits non-zero on `sensitive_anon_policy`.
 
 ## Safety rules
 
@@ -265,6 +261,12 @@ This is a configuration and anonymous-read review aid. It is not a penetration t
 - Agent skill for Claude Code, Cursor, Codex and other SKILL.md agents: [Supabase RLS Review on Agensi](https://www.agensi.io/skills/supabase-rls-review). It walks the agent through the review, policy fixes and a two-user isolation test on staging.
 - MCP listings: [Glama](https://glama.ai/mcp/servers/Tthanh2k6/supabase-rls-check) and [mcprush](https://mcprush.com/to/supabase-rls-check-mcp?ref=badge).
 - Paid manual review of RLS policies, `SECURITY DEFINER` bodies and two-user isolation on staging, from $69 (report plus a ROLLBACK-wrapped fix script): [Upwork](https://www.upwork.com/services/product/2119987807643160130), [Contra](https://contra.com/s/sFUXWqOZ-supabase-security-check-for-lovable-bolt-and-v0-apps).
+
+## How it is tested
+
+- `pytest` runs the offline suite (`python -m pytest -q`; probe tests block real HTTP requests). It covers consent, probing limits and redaction, `scan-env`, `diff`, escaping, English/Vietnamese output, exports for all 20 catalog rules, and MCP tools (including `list_rules`, excluding `probe`). Live PostgreSQL tests skip unless `RLS_CHECK_TEST_DATABASE` is explicitly set.
+- GitHub Actions runs `check.sql` on PostgreSQL 15. `tests/fixtures/seed_pg.sql` plants issues for 19 rules next to controls, and CI compares 38 expected findings (with `basis`) exactly. The mutually exclusive no-policy case uses `seed_realtime_no_policy.sql` and `realtime_no_policy.csv`. CI also checks missing Auth/Realtime objects, anonymous-only and PUBLIC policies, disabled RLS, both policy expressions and restrictive MFA checks.
+- A second CI job, `diff-e2e` (also runnable as `scripts/e2e_diff.py` with `psql` available), applies a small schema, builds a report, reruns unchanged (`diff --fail-on-new high` exits `0`), adds `COMMENT ON TABLE ... IS 'pii'`, reruns, and checks that the same command now exits non-zero on `sensitive_anon_policy`.
 
 ## License
 
